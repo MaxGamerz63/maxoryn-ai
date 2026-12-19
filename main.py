@@ -6,6 +6,9 @@ import base64
 import hashlib
 import secrets
 import sqlite3
+
+import psycopg
+from psycopg.rows import dict_row
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -22,6 +25,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 CHAT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
 JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
@@ -52,7 +56,27 @@ app = FastAPI(title="MAXORYN AI", version="2.0.0")
 app.mount("/generated", StaticFiles(directory=str(GENERATED_DIR)), name="generated")
 
 
+class PostgresConnection:
+    """Small adapter so the app can keep its existing qmark-style SQL."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self.connection.__exit__(exc_type, exc, tb)
+
+    def execute(self, sql, params=()):
+        return self.connection.execute(sql.replace("?", "%s"), params)
+
+
 def db():
+    if DATABASE_URL:
+        return PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10))
+    if IS_VERCEL:
+        raise RuntimeError("DATABASE_URL is required on Vercel. Add your Neon pooled connection string in Vercel Environment Variables.")
     con = sqlite3.connect(DATABASE_PATH)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
@@ -61,32 +85,62 @@ def db():
 
 def init_db():
     with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT UNIQUE NOT NULL,
-            display_name TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'user',
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS chats (
-            id TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            title TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-            role TEXT NOT NULL,
-            text TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id, updated_at);
-        CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
-        """)
+        if DATABASE_URL:
+            statements = [
+                """CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    created_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS chats (
+                    id TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id, updated_at)",
+                "CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id)",
+            ]
+            for statement in statements:
+                con.execute(statement)
+        else:
+            con.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chats (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
+            """)
         if ADMIN_EMAIL and ADMIN_PASSWORD:
             existing = con.execute("SELECT id FROM users WHERE email=?", (ADMIN_EMAIL,)).fetchone()
             if not existing:
@@ -227,12 +281,19 @@ def register(data: AuthInput, request: Request):
         raise HTTPException(400, "Enter a valid email address.")
     with db() as con:
         try:
-            cur = con.execute(
-                "INSERT INTO users(email,display_name,password_hash,created_at) VALUES(?,?,?,?)",
-                (email, name, hash_password(password), now())
-            )
-            user_id = cur.lastrowid
-        except sqlite3.IntegrityError:
+            if DATABASE_URL:
+                row = con.execute(
+                    "INSERT INTO users(email,display_name,password_hash,created_at) VALUES(?,?,?,?) RETURNING id",
+                    (email, name, hash_password(password), now())
+                ).fetchone()
+                user_id = row["id"]
+            else:
+                cur = con.execute(
+                    "INSERT INTO users(email,display_name,password_hash,created_at) VALUES(?,?,?,?)",
+                    (email, name, hash_password(password), now())
+                )
+                user_id = cur.lastrowid
+        except (sqlite3.IntegrityError, psycopg.IntegrityError):
             raise HTTPException(409, "An account with this email already exists.")
     token = make_token(user_id)
     response = {"ok": True, "user": {"id": user_id, "email": email, "display_name": name, "role": "user"}}
@@ -462,12 +523,18 @@ def generate_image(data: ImagePrompt, user=Depends(current_user)):
         response = client.models.generate_content(
             model=IMAGE_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(response_modalities=["IMAGE"])
+            config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"])
         )
         image_part = None
-        for part in response.parts:
-            if part.inline_data:
-                image_part = part
+        # Gemini image models return image data inside the first candidate's parts.
+        candidates = getattr(response, "candidates", None) or []
+        for candidate in candidates:
+            content = getattr(candidate, "content", None)
+            for part in (getattr(content, "parts", None) or []):
+                if getattr(part, "inline_data", None):
+                    image_part = part
+                    break
+            if image_part is not None:
                 break
         if image_part is None:
             raise HTTPException(502, "The image model returned no image. Check model access.")
