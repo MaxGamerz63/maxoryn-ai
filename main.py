@@ -28,9 +28,20 @@ JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
-DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(BASE_DIR / "maxoryn.db")))
-GENERATED_DIR = BASE_DIR / "generated"
-GENERATED_DIR.mkdir(exist_ok=True)
+# Vercel's deployed application directory is read-only. Use /tmp for
+# temporary runtime files there; use the project folder for local development.
+IS_VERCEL = os.getenv("VERCEL", "").lower() == "1"
+RUNTIME_DIR = Path(os.getenv("MAXORYN_DATA_DIR", "/tmp/maxoryn")) if IS_VERCEL else BASE_DIR
+RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+
+_database_setting = Path(os.getenv("DATABASE_PATH", "maxoryn.db"))
+if IS_VERCEL and not _database_setting.is_absolute():
+    DATABASE_PATH = RUNTIME_DIR / _database_setting.name
+else:
+    DATABASE_PATH = _database_setting if _database_setting.is_absolute() else BASE_DIR / _database_setting
+
+GENERATED_DIR = RUNTIME_DIR / "generated"
+GENERATED_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_FILE_SIZE = 15 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 12000
