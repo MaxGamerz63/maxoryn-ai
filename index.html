@@ -95,4 +95,6 @@ function openImageGenerator(){$('imagePrompt').value='';$('imageStatus').textCon
 async function generateImage(){const prompt=$('imagePrompt').value.trim();if(!prompt)return;$('imageStatus').textContent='Generating image… this may take a little while.';try{const d=await api('/api/image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})});$('imageStatus').innerHTML='Image generated.';const row=addMessage('assistant','Generated image: '+prompt,true);const img=document.createElement('img');img.className='message-image';img.src=d.image_url;img.alt=prompt;row.querySelector('.message-body').appendChild(img);closeModal('imageModal');$('welcome').style.display='none'}catch(e){$('imageStatus').textContent=e.message}}
 async function openAdmin(){try{const d=await api('/api/admin/stats');$('adminStats').innerHTML='<p>Users: '+d.users+' · Chats: '+d.chats+' · Messages: '+d.messages+'</p><h3>Latest users</h3><table class="admin-table"><tr><th>Email</th><th>Name</th></tr>'+d.latest_users.map(u=>'<tr><td>'+escapeHTML(u.email)+'</td><td>'+escapeHTML(u.display_name)+'</td></tr>').join('')+'</table>';$('adminModal').classList.remove('hidden')}catch(e){alert(e.message)}}
 boot();
-</script></body></html>
+</script>
+<script defer src="https://cdn.vercel-insights.com/v1/script.js"></script>
+</body></html>
