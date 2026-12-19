@@ -544,20 +544,31 @@ def generate_image(data: ImagePrompt, user=Depends(current_user)):
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=120) as result:
-            response_data = json.loads(result.read().decode("utf-8"))
+            response_body = result.read()
+            content_type = result.headers.get("Content-Type", "").lower()
 
-        if not response_data.get("success", True):
-            errors = response_data.get("errors") or []
-            message = errors[0].get("message", "Cloudflare image generation failed.") if errors else "Cloudflare image generation failed."
-            print("MAXORYN CLOUDFLARE IMAGE ERROR:", message)
-            raise HTTPException(502, "Cloudflare could not generate this image. Check the Workers AI token permissions and usage limit.")
+        # Cloudflare image responses may be JSON/base64 or raw image bytes.
+        if "application/json" in content_type or response_body.lstrip().startswith(b"{"):
+            response_data = json.loads(response_body.decode("utf-8"))
+            if not response_data.get("success", True):
+                errors = response_data.get("errors") or []
+                message = errors[0].get("message", "Cloudflare image generation failed.") if errors else "Cloudflare image generation failed."
+                print("MAXORYN CLOUDFLARE IMAGE ERROR:", message)
+                raise HTTPException(502, "Cloudflare could not generate this image. Check the Workers AI token permissions and usage limit.")
 
-        image_b64 = (response_data.get("result") or {}).get("image")
-        if not image_b64:
-            raise HTTPException(502, "Cloudflare returned no image. Please try again.")
+            model_result = response_data.get("result") or {}
+            image_b64 = model_result.get("image") if isinstance(model_result, dict) else model_result
+            if not image_b64:
+                raise HTTPException(502, "Cloudflare returned no image. Please try again.")
+            image_bytes = base64.b64decode(image_b64, validate=True)
+            extension = ".jpg"
+        elif response_body and content_type.startswith("image/"):
+            image_bytes = response_body
+            extension = ".png" if "png" in content_type else ".jpg"
+        else:
+            raise HTTPException(502, "Cloudflare returned an unsupported image response. Please try again.")
 
-        image_bytes = base64.b64decode(image_b64, validate=True)
-        filename = f"{secrets.token_hex(16)}.jpg"
+        filename = f"{secrets.token_hex(16)}{extension}"
         target = GENERATED_DIR / filename
         target.write_bytes(image_bytes)
         return {"image_url": f"/generated/{filename}", "prompt": prompt}
