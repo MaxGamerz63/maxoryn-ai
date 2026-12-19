@@ -27,7 +27,9 @@ load_dotenv(BASE_DIR / ".env")
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 CHAT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
@@ -516,38 +518,63 @@ Use readable Markdown formatting. Do not introduce yourself unless asked.
 @app.post("/api/image")
 def generate_image(data: ImagePrompt, user=Depends(current_user)):
     prompt = data.prompt.strip()
-    if not prompt or len(prompt) > 3000:
-        raise HTTPException(400, "Enter an image prompt (maximum 3000 characters).")
+    if not prompt or len(prompt) > 2048:
+        raise HTTPException(400, "Enter an image prompt (maximum 2048 characters).")
+    if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
+        raise HTTPException(503, "Cloudflare image generation is not configured. Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in Vercel.")
+
     try:
-        client = get_client()
-        response = client.models.generate_content(
-            model=IMAGE_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"])
+        import urllib.request
+        import urllib.error
+
+        url = (
+            "https://api.cloudflare.com/client/v4/accounts/"
+            + CLOUDFLARE_ACCOUNT_ID
+            + "/ai/run/"
+            + CLOUDFLARE_IMAGE_MODEL
         )
-        image_part = None
-        # Gemini image models return image data inside the first candidate's parts.
-        candidates = getattr(response, "candidates", None) or []
-        for candidate in candidates:
-            content = getattr(candidate, "content", None)
-            for part in (getattr(content, "parts", None) or []):
-                if getattr(part, "inline_data", None):
-                    image_part = part
-                    break
-            if image_part is not None:
-                break
-        if image_part is None:
-            raise HTTPException(502, "The image model returned no image. Check model access.")
-        image = image_part.as_image()
-        filename = f"{secrets.token_hex(16)}.png"
+        payload = json.dumps({"prompt": prompt, "steps": 4}).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Authorization": "Bearer " + CLOUDFLARE_API_TOKEN,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=120) as result:
+            response_data = json.loads(result.read().decode("utf-8"))
+
+        if not response_data.get("success", True):
+            errors = response_data.get("errors") or []
+            message = errors[0].get("message", "Cloudflare image generation failed.") if errors else "Cloudflare image generation failed."
+            print("MAXORYN CLOUDFLARE IMAGE ERROR:", message)
+            raise HTTPException(502, "Cloudflare could not generate this image. Check the Workers AI token permissions and usage limit.")
+
+        image_b64 = (response_data.get("result") or {}).get("image")
+        if not image_b64:
+            raise HTTPException(502, "Cloudflare returned no image. Please try again.")
+
+        image_bytes = base64.b64decode(image_b64, validate=True)
+        filename = f"{secrets.token_hex(16)}.jpg"
         target = GENERATED_DIR / filename
-        image.save(str(target))
+        target.write_bytes(image_bytes)
         return {"image_url": f"/generated/{filename}", "prompt": prompt}
+
     except HTTPException:
         raise
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")[:1500]
+        print("MAXORYN CLOUDFLARE HTTP ERROR:", exc.code, error_body)
+        if exc.code in (401, 403):
+            raise HTTPException(502, "Cloudflare rejected the API token. Check its Workers AI permissions.")
+        if exc.code == 429:
+            raise HTTPException(429, "Cloudflare Workers AI usage limit reached. Please try again later.")
+        raise HTTPException(502, "Cloudflare image service could not complete the request. Please try again.")
     except Exception as exc:
-        print("MAXORYN IMAGE ERROR:", repr(exc))
-        raise HTTPException(502, "Image generation is unavailable for this API key/model. Check Gemini image-model access.")
+        print("MAXORYN CLOUDFLARE IMAGE ERROR:", repr(exc))
+        raise HTTPException(502, "Cloudflare image generation failed. Please try again.")
 
 
 @app.get("/api/admin/stats")
